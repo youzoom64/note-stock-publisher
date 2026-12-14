@@ -1892,8 +1892,8 @@ class MainWindow(QMainWindow):
             for post in self.store.posts():
                 if not post['draft_key'] and post['title'].strip() and post['body'].strip() and post['status'] not in LOCKED:
                     submit(self.store,'save_note_draft',post['id'],{'due':post['due'],'queue':post['status']=='queued'},'migrate:'+post['id'])
-        if status not in {"published", "connected",'prepared','native_reserved','native_private','listed','imported'}:
-            self.timer.stop()
+        # An individual operation never disables the scheduler for other posts.
+        # Scheduler.tick still enforces the saved pause and busy state.
         if status=='prepared' and self.current_id and self.worker.post and self.worker.post['id']==self.current_id and not self.dirty:
             self.load(self.current_id)
         self.notify(message+('\n公開URL: '+url if status=='published' and url else ''),
