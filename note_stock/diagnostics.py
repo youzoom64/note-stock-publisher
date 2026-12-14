@@ -1,13 +1,68 @@
 import json
 import faulthandler
 import logging
+import re
+import sqlite3
 import sys
 import threading
 import traceback
 from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 _write_lock = threading.RLock()
 DEFAULT_ENABLED = True
+
+_SECRET_KEY = (r'(?:password|passwd|pwd|(?:access[_-]?|refresh[_-]?|bot[_-]?)?token|'
+               r'client[_-]?secret|api[_-]?key|authorization|cookie|session(?:[_-]?id)?|credentials?)')
+_SECRET_VALUE = re.compile(
+    r'''(["']?\b''' + _SECRET_KEY + r'''\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)''',
+    re.IGNORECASE)
+
+
+def _safe_message(value):
+    """Keep error details, without credentials, URL queries or frame locals."""
+    try:
+        text = str(value)
+    except Exception:
+        return '<exception message unavailable>'
+    text = re.sub(r'(?im)\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:[^\r\n]+',
+                  '[REDACTED HEADER]', text)
+    text = _SECRET_VALUE.sub(r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)\bBearer\s+[^\s,;"\']+', 'Bearer [REDACTED]', text)
+    text = re.sub(r'\b(?:mfa\.[\w-]{20,}|[\w-]{23,}\.[\w-]{6,}\.[\w-]{20,})\b',
+                  '[REDACTED TOKEN]', text)
+
+    def safe_url(match):
+        raw = match.group(0)
+        try:
+            parts = urlsplit(raw)
+            host = parts.netloc.rsplit('@', 1)[-1]
+            path = re.sub(r'(/webhooks/[^/]+/)[^/]+', r'\1[REDACTED]', parts.path)
+            return urlunsplit((parts.scheme, host, path,
+                               '[REDACTED]' if parts.query else '',
+                               '[REDACTED]' if parts.fragment else ''))
+        except ValueError:
+            return '[REDACTED URL]'
+
+    text = re.sub(r'''https?://[^\s<>"']+''', safe_url, text)
+    return text if len(text) <= 8192 else text[:8192] + ' [truncated]'
+
+
+def _exception_details(exc):
+    details = {'exception': type(exc).__name__, 'exception_module': type(exc).__module__,
+               'message': _safe_message(exc),
+               'stack': [f'{frame.filename}:{frame.lineno}:{frame.name}'
+                         for frame in traceback.extract_tb(exc.__traceback__, limit=-12)]}
+    for attribute, key in [('status', 'http_status'), ('code', 'discord_code'),
+                           ('errno', 'errno'), ('winerror', 'winerror'),
+                           ('sqlite_errorcode', 'sqlite_errorcode')]:
+        value = getattr(exc, attribute, None)
+        if type(value) is int:
+            details[key] = value
+    name = getattr(exc, 'sqlite_errorname', None)
+    if isinstance(name, str) and re.fullmatch(r'SQLITE_[A-Z0-9_]+', name):
+        details['sqlite_errorname'] = name
+    return details
 
 class Diagnostics:
     """Session diagnostics; the operational history lives separately in SQLite."""
@@ -40,13 +95,26 @@ class Diagnostics:
         if not enabled:
             return
         if isinstance(exc, BaseException):
-            fields['exception'] = type(exc).__name__
-            for attribute,key in [('status','http_status'),('code','discord_code')]:
-                value=getattr(exc,attribute,None)
-                if type(value) is int:
-                    fields.setdefault(key,value)
-            fields['stack'] = [f'{frame.filename}:{frame.lineno}:{frame.name}'
-                               for frame in traceback.extract_tb(exc.__traceback__, limit=-12)]
+            fields.update(_exception_details(exc))
+            seen = {id(exc)}
+            cause = exc
+            chain = []
+            for _ in range(8):
+                relation = 'cause' if cause.__cause__ is not None else 'context'
+                cause = cause.__cause__ if cause.__cause__ is not None else (
+                    None if cause.__suppress_context__ else cause.__context__)
+                if cause is None or id(cause) in seen:
+                    break
+                seen.add(id(cause))
+                chain.append({'relation': relation, **_exception_details(cause)})
+            if chain:
+                fields['exception_chain'] = chain
+            if isinstance(exc, sqlite3.Error) or any(item['exception_module'] == 'sqlite3' for item in chain):
+                database = getattr(self.store, 'db', None)
+                if database is not None:
+                    fields['database'] = str(database)
+        elif isinstance(exc, str):
+            fields['message'] = _safe_message(exc)
         self.record(event, level='error', **fields)
 
 
@@ -56,8 +124,14 @@ class ErrorHandler(logging.Handler):
         self.diagnostics = diagnostics
 
     def emit(self, record):
-        # Library messages can contain HTTP bodies or credentials.
-        self.diagnostics.error('library_error', record.exc_info[1] if record.exc_info else None,
+        # Check the switch before formatting library messages or their arguments.
+        try:
+            if not self.diagnostics.enabled():
+                return
+        except Exception:
+            return
+        error = record.exc_info[1] if record.exc_info else record.getMessage()
+        self.diagnostics.error('library_error', error,
                                logger=record.name, source=record.funcName, line=record.lineno)
 
 
@@ -105,6 +179,6 @@ class DiagnosticSession:
             self.enabled = True
             self.started = True
 
-    def qt_message(self, kind, context, _message):
+    def qt_message(self, kind, context, message):
         if kind.name in {'QtCriticalMsg','QtFatalMsg'}:
-            self.log.error('qt_error', severity=kind.name, source=context.file, line=context.line)
+            self.log.error('qt_error', message, severity=kind.name, source=context.file, line=context.line)

@@ -222,13 +222,13 @@ def test_diagnostic_session_preserves_logs_until_next_start(store):
 
     first = DiagnosticSession(store)
     first.configure(True)
-    error = RuntimeError('test credential must not appear')
+    error = RuntimeError('operation failed: token=test-credential-must-not-appear')
     first.log.error('operation_failed',error,stage='startup')
     first.configure(False)
     path = store.root/'logs'/'diagnostics.jsonl'
     data = path.read_text(encoding='utf-8')
     assert 'operation_failed' in data and 'RuntimeError' in data
-    assert 'test credential' not in data
+    assert 'operation failed' in data and 'test-credential-must-not-appear' not in data
     first.log.error('disabled_error',error)
     assert path.read_text(encoding='utf-8')==data
     second = DiagnosticSession(store)

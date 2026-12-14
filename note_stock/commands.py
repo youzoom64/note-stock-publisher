@@ -77,7 +77,9 @@ class Commands:
         if self.window and self.window.dirty and command not in {'status','list','get','export','pause','resume'}:
             raise ValueError('GUIで編集中の原稿を保存してから実行してください。')
         if command == 'status':
+            timer=getattr(self.window,'timer',None)
             result = {'paused':self.store.setting('paused',True),'account':self.store.setting('account',''),
+                      'scheduler_active':bool(timer is not None and timer.isActive()),
                       'busy':self.window.busy() if self.window else False,'pid':os.getpid(),'posts':self.store.posts()}
         elif command in {'list','export'}:
             result = self.store.posts()
